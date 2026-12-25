@@ -8,6 +8,8 @@ import requests
 API = "https://api.recf.org/api/v2"
 REQUEST_GAP = 1.1
 MAX_MINUTES = float(os.getenv("MAX_MINUTES", "100"))
+LEAGUE_WAIT = timedelta(hours=2.5)
+OTHER_WAIT = timedelta(hours=4.5)
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
@@ -80,11 +82,11 @@ def sync_times():
     seen, offset = {}, 0
     while True:
         rows = db_call("GET", "events", params={
-            "select": "id,synced_at", "order": "id",
+            "select": "id,synced_at,teams_synced_at", "order": "id",
             "limit": 1000, "offset": offset}).json()
         if not rows:
             return seen
-        seen.update({row["id"]: row["synced_at"] for row in rows})
+        seen.update({row["id"]: row for row in rows})
         offset += len(rows)
 
 
@@ -143,12 +145,12 @@ def priority(event, last_sync, now):
     active = bool(start and end and start - day <= now <= end + 3 * day)
     if active:
         long_running = end - start > 7 * day
-        if age and long_running and age < timedelta(hours=12):
+        if age and long_running and age < LEAGUE_WAIT:
             return None
         return (0, last or datetime.min)
     if last is None:
         return (1, datetime.min)
-    if age > 7 * day:
+    if age >= OTHER_WAIT:
         return (2, last)
     return None
 
@@ -209,6 +211,62 @@ def sync_matches(event, division_id):
     upsert("match_teams", links, ["match_id", "team_id"])
 
 
+def roster_priority(event, last_sync, now):
+    start = parse(event.get("start"))
+    end = parse(event.get("end")) or start
+    last = parse(last_sync)
+    day = timedelta(days=1)
+    distance = abs(start - now) if start else timedelta.max
+    if last is None:
+        return (0, distance)
+    wait = OTHER_WAIT
+    if start and start - day <= now <= end + 3 * day:
+        wait = LEAGUE_WAIT if end - start > 7 * day else timedelta(0)
+    return (1, distance) if now - last >= wait else None
+
+
+def sync_roster(event):
+    eid = event["id"]
+    entries = get_all(f"/events/{eid}/teams")
+    if entries:
+        teams = []
+        for t in entries:
+            loc = t.get("location") or {}
+            teams.append({
+                "id": t["id"], "number": clean(t.get("number")),
+                "name": clean(t.get("team_name")),
+                "program_code": (t.get("program") or {}).get("abbr"),
+                "organization": clean(t.get("organization")), "grade": t.get("grade"),
+                "city": clean(loc.get("city")), "region": clean(loc.get("region")),
+                "postcode": loc.get("postcode"), "country": loc.get("country"),
+            })
+        upsert("teams", teams, ["id"])
+        db_call("DELETE", "event_teams", params={"event_id": f"eq.{eid}"})
+        upsert("event_teams", [{"event_id": eid, "team_id": t["id"]} for t in entries],
+               ["event_id", "team_id"])
+    db_call("PATCH", "events", params={"id": f"eq.{eid}"},
+            json={"teams_synced_at": datetime.now(timezone.utc).isoformat()})
+
+
+def run_queue(label, queue, action, started):
+    queue.sort(key=lambda item: item[:2])
+    print(f"{len(queue)} events need {label}")
+    failed = done = 0
+    for _, eid, event in queue:
+        if time.monotonic() - started > MAX_MINUTES * 60:
+            print(f"Time budget hit; {len(queue) - done - failed} left for next run")
+            break
+        try:
+            action(event)
+            done += 1
+            print(f"ok {eid} {event.get('name')}")
+        except Exception as e:
+            failed += 1
+            print(f"FAILED {eid}: {e}")
+    print(f"Done with {label}: {done} synced, {failed} failed")
+    return failed
+
+
 def sync_event(event):
     eid = event["id"]
     divisions = get_all(f"/events/{eid}/divisions")
@@ -234,28 +292,18 @@ def main():
            ["id"])
 
     last = sync_times()
-    queue = []
+    results, rosters = [], []
     for e in events:
-        p = priority(e, last.get(e["id"]), now)
+        row = last.get(e["id"]) or {}
+        p = priority(e, row.get("synced_at"), now)
         if p is not None:
-            queue.append((p, e["id"], e))
-    queue.sort(key=lambda item: item[:2])
-    print(f"{len(queue)} events need syncing")
+            results.append((p, e["id"], e))
+        p = roster_priority(e, row.get("teams_synced_at"), now)
+        if p is not None:
+            rosters.append((p, e["id"], e))
 
-    failed = done = 0
-    for _, eid, event in queue:
-        if time.monotonic() - started > MAX_MINUTES * 60:
-            print(f"Time budget hit; {len(queue) - done - failed} left for next run")
-            break
-        try:
-            sync_event(event)
-            done += 1
-            print(f"ok {eid} {event.get('name')}")
-        except Exception as e:
-            failed += 1
-            print(f"FAILED {eid}: {e}")
-
-    print(f"Done: {done} synced, {failed} failed")
+    failed = run_queue("results", results, sync_event, started)
+    failed += run_queue("team lists", rosters, sync_roster, started)
     if failed:
         sys.exit(1)
 
