@@ -1,0 +1,23 @@
+name: RECF sync
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+concurrency:
+  group: recf-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -u sync.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          RECF_API_KEY: ${{ secrets.RECF_API_KEY }}
